@@ -93,13 +93,19 @@ Pick from a curated set of Material You colour palettes, or dial in your own acc
 
 ## Getting Started
 
-LastWave uses the free Last.fm API. You'll need a Last.fm account and a personal API key to get started.
+Public listening history can be imported without a Last.fm API key or a Pro subscription. Install LastWave, open **Settings → Data Management**, enter your Last.fm username, leave **Website** selected, and tap **Import by username**. You can also import an existing CSV, JSON or XML export.
 
-1. **Create a Last.fm API key** at [last.fm/api/account/create](https://www.last.fm/api/account/create) — it's free and takes about a minute.
-2. **Install LastWave** on your Android device.
-3. Open the app and go to **Settings**.
-4. Enter your **Last.fm username**, **API Key**, and **API Secret**.
-5. Head to the **Home** screen — your stats will load automatically.
+The existing live dashboard, catalogue search and playlist discovery features use the Last.fm API and remain subject to its access requirements. Configure credentials in **Settings → Last.fm Account** for those features. A Last.fm API key is not a guarantee of free API access: the service can return error 33 when its owner does not have an active Pro subscription.
+
+### Import Last.fm listening history
+
+**Website** import reads the user's public Last.fm library through an isolated browser in the Android app. The first page opens a normal browser view, and Last.fm may request browser verification. Complete it there if prompted. Private histories are not accessible. Public pages generally display times to the minute and may omit albums or MusicBrainz IDs; existing exports retain their original data. Website imports take longer than API imports and can stop if Last.fm changes its page layout or blocks the browser. Already imported pages are kept if an import stops.
+
+Use one source for a history to avoid duplicates between approximate website timestamps and exact API/export timestamps. The importer preserves repeated plays within the same displayed minute locally and skips records already saved from the same source. ListenBrainz may merge identical plays with the same minute timestamp. The **Stop import** button keeps completed pages.
+
+The optional **Last.fm API** source uses an eligible app key from `LASTFM_API_KEY` in Gradle properties, the build environment, or a Git-ignored `lastfm-import.properties` file at the repository root (`LASTFM_API_KEY=<app key>`). It can also use a key saved in Settings. No API secret is required for history import. API source access remains subject to Last.fm's subscription requirements.
+
+Imported scrobbles are saved in on-device IndexedDB and can be browsed using **View saved listening history** without an API key or network connection. To send them to ListenBrainz, enter a ListenBrainz user token and select **Also send imported listens to ListenBrainz**. You can also sync previously imported listens later; successfully sent listens are marked locally so repeating the sync does not send them again.
 
 ---
 
@@ -107,7 +113,8 @@ LastWave uses the free Last.fm API. You'll need a Last.fm account and a personal
 
 - Android device
 - A [Last.fm](https://www.last.fm) account
-- A free Last.fm API key
+- A public Last.fm history or an existing export for history import
+- Eligible Last.fm API access for live API features
 
 ---
 
@@ -120,3 +127,5 @@ cd lastwave
 ```
 
 Open the project in Android Studio, or build via the Gradle wrapper. The app targets a standard Android SDK setup with no external library dependencies beyond the Android framework.
+
+The history importer has local checks for HTML parsing, timezones, pagination, duplicate handling, cancellation, IndexedDB and ListenBrainz request formatting. With Node.js installed, run `npm ci --prefix tests` followed by `npm test --prefix tests`. These checks use local fixtures and simulated storage/network responses; they do not verify Last.fm's live browser challenge or perform real ListenBrainz submissions.

@@ -11,7 +11,7 @@
 // a stale file. Previously only applied to CSS; HTML/JS had no cache-busting
 // at all, which could silently keep old generation logic running after a
 // rebuild even though the source file on disk was already fixed.
-const BUILD_VERSION = '9';
+const BUILD_VERSION = '13';
 
 const PAGE_TITLES = {
   home:      'LastWave',

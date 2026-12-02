@@ -246,6 +246,76 @@
 
   <!-- ── Data Management ────────────────────────────────────── -->
   <div class="section-title">Data Management</div>
+  <div class="card settings-card history-import-card">
+    <div class="settings-label">Import Last.fm listening history</div>
+    <div class="settings-hint" style="margin-bottom:12px">
+      Import public scrobbles with just a username, or choose a CSV, JSON or XML export.
+    </div>
+    <input
+      type="text"
+      id="historyImportUsername"
+      class="text-input"
+      placeholder="Last.fm username"
+      autocomplete="off"
+      autocorrect="off"
+      spellcheck="false"
+    />
+    <label class="settings-label" for="historyImportSource" style="display:block;margin-top:12px">Import source</label>
+    <select id="historyImportSource" class="text-input">
+      <option value="website">Website — no API key or Pro needed</option>
+      <option value="api">Last.fm API — requires an eligible API key</option>
+    </select>
+    <div class="settings-hint" style="margin-top:8px">
+      Website import may ask for browser verification and can take longer. Displayed timestamps have minute precision; export files preserve exact times. Use one source per history to avoid duplicates between website and export imports.
+    </div>
+    <button class="btn-primary full-width" id="historyImportUsernameButton" onclick="importLastFmHistoryByUsername()" style="margin-top:10px">
+      <span class="material-symbols-rounded">person_search</span>
+      Import by username
+    </button>
+    <button class="btn-secondary full-width hidden" id="historyImportCancelButton" onclick="cancelHistoryImport()" style="margin-top:10px">Stop import</button>
+    <button class="btn-secondary full-width" id="historyImportFileButton" onclick="triggerHistoryImportFile()" style="margin-top:10px">
+      <span class="material-symbols-rounded">upload_file</span>
+      Import CSV / JSON / XML file
+    </button>
+    <input type="file" id="historyImportFileInput" accept="text/csv,.csv,application/json,.json,text/xml,application/xml,.xml" style="display:none" onchange="handleHistoryImportFileSelected(event)" />
+    <label class="history-import-sync-option">
+      <input type="checkbox" id="historyImportListenBrainz" />
+      <span>Also send imported listens to ListenBrainz</span>
+    </label>
+    <input
+      type="password"
+      id="historyImportListenBrainzToken"
+      class="text-input"
+      placeholder="ListenBrainz user token"
+      autocomplete="off"
+      autocorrect="off"
+      spellcheck="false"
+    />
+    <div class="settings-hint" style="margin-top:6px">
+      Find your token in ListenBrainz → Settings → Account.
+    </div>
+    <button class="btn-secondary full-width" id="historyImportSyncButton" onclick="syncImportedHistoryToListenBrainz()" style="margin-top:10px">
+      <span class="material-symbols-rounded">sync</span>
+      Sync saved listens to ListenBrainz
+    </button>
+    <div class="history-import-progress hidden" id="historyImportProgress" role="status" aria-live="polite"></div>
+    <div class="settings-hint" id="historyImportCount" style="margin-top:10px"></div>
+    <button class="btn-secondary full-width" onclick="showSavedListeningHistory()" style="margin-top:10px">
+      <span class="material-symbols-rounded">library_music</span>
+      View saved listening history
+    </button>
+    <div class="hidden" id="savedListeningHistory">
+      <div id="savedListeningHistoryList" class="saved-history-list" role="list"></div>
+      <div class="saved-history-paging">
+        <button class="btn-secondary" id="savedHistoryNewer" onclick="showSavedListeningHistory(-1)">Newer</button>
+        <button class="btn-secondary" id="savedHistoryOlder" onclick="showSavedListeningHistory(1)">Older</button>
+      </div>
+    </div>
+    <div class="settings-hint" style="margin-top:8px">
+      Imported scrobbles are stored on this device. Repeating an import from the same source skips already saved plays.
+    </div>
+  </div>
+
   <div class="card settings-card">
     <button class="btn-secondary full-width" onclick="clearSeenTracksUI()" style="margin-bottom:10px">
       <span class="material-symbols-rounded">history_toggle_off</span>
@@ -259,7 +329,7 @@
       Clear All Saved Data
     </button>
     <div class="settings-hint settings-hint-oneline" style="margin-top:10px;margin-bottom:16px;text-align:center">
-      Removes credentials, playlists and all cached data
+      Removes credentials, playlists, imported history and all cached data
     </div>
   </div>
 
@@ -271,7 +341,7 @@
       Backup Data
     </button>
     <div class="settings-hint settings-hint-oneline" style="margin-bottom:16px;text-align:center">
-      Back up remembered songs and playlists.
+      Back up playlists, settings and imported listening history.
     </div>
     <button class="btn-secondary full-width" onclick="triggerRestoreData()" style="margin-bottom:10px">
       <span class="material-symbols-rounded">cloud_download</span>
@@ -279,7 +349,7 @@
     </button>
     <input type="file" id="restoreFileInput" accept="application/json,.json" style="display:none" onchange="handleRestoreFileSelected(event)" />
     <div class="settings-hint settings-hint-oneline" style="margin-bottom:16px;text-align:center">
-      Restore remembered songs and playlists.
+      Restore playlists, settings and imported listening history.
     </div>
   </div>
 

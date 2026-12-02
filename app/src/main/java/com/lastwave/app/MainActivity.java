@@ -37,6 +37,7 @@ import androidx.webkit.WebViewFeature;
 import java.io.*;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import org.json.JSONObject;
 
 // API 27+ only — guarded by Build.VERSION check at runtime
 import android.app.WallpaperColors;
@@ -76,6 +77,7 @@ import androidx.core.splashscreen.SplashScreen;
 public class MainActivity extends AppCompatActivity {
 
     private WebView webView;
+    private LastFmHistoryBrowser historyBrowser;
     private static final int  PERMISSION_REQUEST = 1001;
     private static final String PREFS_NAME       = "lastwave_prefs";
     private static final String PREF_SESSION_KEY = "lw_session_key";
@@ -299,6 +301,15 @@ public class MainActivity extends AppCompatActivity {
 
         // ── Setup JS Interface (Android <-> WebView bridge) ──────────────────
         webView.addJavascriptInterface(new JSBridge(), "AndroidBridge");
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (historyBrowser != null) {
+            historyBrowser.dispose();
+            historyBrowser = null;
+        }
+        super.onDestroy();
     }
 
     @Override
@@ -615,6 +626,41 @@ public class MainActivity extends AppCompatActivity {
         public String getAppVersion() {
             try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
             catch (Exception e) { return "1.0.0"; }
+        }
+
+        /**
+         * Returns LastWave's public, read-only Last.fm API key for username-only
+         * history imports. This key is an app identifier, not a user secret.
+         */
+        @JavascriptInterface
+        public String getLastFmImportApiKey() {
+            return BuildConfig.LASTFM_IMPORT_API_KEY;
+        }
+
+        @JavascriptInterface
+        public void readPublicLastFmHistoryPage(String requestId, String username, int page) {
+            runOnUiThread(() -> {
+                if (historyBrowser == null) {
+                    historyBrowser = new LastFmHistoryBrowser(MainActivity.this, (id, html, error) -> {
+                        if (!isFinishing() && !isDestroyed()) {
+                            webView.evaluateJavascript("window._lwPublicLastFmPageResult("
+                                    + JSONObject.quote(id) + "," + JSONObject.quote(html) + ","
+                                    + JSONObject.quote(error) + ");", null);
+                        }
+                    });
+                }
+                historyBrowser.requestPage(requestId, username.trim(), page);
+            });
+        }
+
+        @JavascriptInterface
+        public void closePublicLastFmHistoryBrowser() {
+            runOnUiThread(() -> {
+                if (historyBrowser != null) {
+                    historyBrowser.dispose();
+                    historyBrowser = null;
+                }
+            });
         }
     }
 

@@ -2,3 +2,5 @@
 .git/
 .acside/
 .gradle/
+lastfm-import.properties
+tests/node_modules/

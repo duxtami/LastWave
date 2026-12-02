@@ -45,14 +45,17 @@ window.screen_settings = function () {
   const elUser   = document.getElementById('settingsUsername');
   const elKey    = document.getElementById('settingsApiKey');
   const elSecret = document.getElementById('settingsApiSecret');
+  const importUser = document.getElementById('historyImportUsername');
   if (elUser)   elUser.value   = state.username   || '';
   if (elKey)    elKey.value    = state.apiKey      || '';
   if (elSecret) elSecret.value = state.apiSecret   || '';
+  if (importUser) importUser.value = state.username || '';
 
   _refreshToggles();
   _refreshPaletteActive();
   _refreshSeenCount();
   _refreshApiSection();
+  _refreshHistoryImportCount();
 };
 
 // ─────────────────────────────────────────────────────────────
@@ -321,11 +324,13 @@ function clearSeenTracksUI() {
 }
 
 function clearAllData() {
+  if (_historyImportRunning) { showToast('Stop the history import before clearing data', 'error'); return; }
   showModal(
     'Clear All Data',
-    'This will remove your credentials, playlists, and all cached data. Are you sure?',
+    'This will remove your credentials, playlists, imported listening history, and all cached data. Are you sure?',
     () => {
       localStorage.clear();
+      _deleteImportedHistory().then(() => _refreshHistoryImportCount()).catch(() => {});
       state.username   = '';
       state.apiKey     = '';
       state.apiSecret  = '';
@@ -349,38 +354,673 @@ function clearAllData() {
 }
 
 // ═════════════════════════════════════════════════════════════
+//  LISTENING HISTORY IMPORT
+//  Public website pages require no API key. An optional API source is
+//  available for eligible keys. Plays are saved in IndexedDB and can
+//  be sent to ListenBrainz in historical batches.
+// ═════════════════════════════════════════════════════════════
+
+const LW_HISTORY_DB_NAME = 'lastwave-listening-history';
+const LW_HISTORY_STORE = 'plays';
+const LW_HISTORY_BATCH_SIZE = 200;
+let _historyDbPromise = null;
+let _historyImportRunning = false;
+let _historyImportCancelled = false;
+let _savedHistoryPage = 0;
+
+function cancelHistoryImport() {
+  _historyImportCancelled = true;
+  Platform.closePublicLastFmHistoryBrowser();
+  _historyProgress('Stopping import. Already saved listens will be kept.');
+}
+
+function _checkHistoryImportCancelled() {
+  if (_historyImportCancelled) throw new Error('Import cancelled');
+}
+
+function _openHistoryDb() {
+  if (_historyDbPromise) return _historyDbPromise;
+  _historyDbPromise = new Promise((resolve, reject) => {
+    if (!window.indexedDB) {
+      reject(new Error('This device does not support local history storage.'));
+      return;
+    }
+    const request = indexedDB.open(LW_HISTORY_DB_NAME, 2);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      let store;
+      if (!db.objectStoreNames.contains(LW_HISTORY_STORE)) {
+        store = db.createObjectStore(LW_HISTORY_STORE, { keyPath: 'id' });
+        store.createIndex('lbzSynced', 'lbzSynced', { unique: false });
+      } else {
+        store = request.transaction.objectStore(LW_HISTORY_STORE);
+      }
+      if (!store.indexNames.contains('timestamp')) store.createIndex('timestamp', 'timestamp', { unique: false });
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error('Could not open local history storage.'));
+  }).catch(error => {
+    _historyDbPromise = null;
+    throw error;
+  });
+  return _historyDbPromise;
+}
+
+function _deleteImportedHistory() {
+  const closeCurrent = _historyDbPromise
+    ? _historyDbPromise.then(db => db.close()).catch(() => {})
+    : Promise.resolve();
+  _historyDbPromise = null;
+  return closeCurrent.then(() => new Promise((resolve, reject) => {
+    if (!window.indexedDB) { resolve(); return; }
+    const request = indexedDB.deleteDatabase(LW_HISTORY_DB_NAME);
+    request.onsuccess = () => resolve();
+    request.onerror = () => reject(request.error || new Error('Could not clear imported history.'));
+    request.onblocked = () => reject(new Error('Close other LastWave screens before clearing history.'));
+  }));
+}
+
+function _historyProgress(message, isError) {
+  const el = document.getElementById('historyImportProgress');
+  if (!el) return;
+  el.textContent = message || '';
+  el.classList.toggle('hidden', !message);
+  el.classList.toggle('history-import-error', !!isError);
+}
+
+function _setHistoryImportBusy(busy) {
+  _historyImportRunning = !!busy;
+  if (busy) _historyImportCancelled = false;
+  ['historyImportUsernameButton', 'historyImportFileButton', 'historyImportSyncButton'].forEach(id => {
+    const button = document.getElementById(id);
+    if (button) button.disabled = !!busy;
+  });
+  document.getElementById('historyImportCancelButton')?.classList.toggle('hidden', !busy);
+}
+
+async function _refreshHistoryImportCount() {
+  const el = document.getElementById('historyImportCount');
+  if (!el) return;
+  try {
+    const db = await _openHistoryDb();
+    const tx = db.transaction(LW_HISTORY_STORE, 'readonly');
+    const store = tx.objectStore(LW_HISTORY_STORE);
+    const totalRequest = store.count();
+    const pendingRequest = store.index('lbzSynced').count(IDBKeyRange.only(0));
+    const [total, pending] = await Promise.all([
+      new Promise((resolve, reject) => {
+        totalRequest.onsuccess = () => resolve(totalRequest.result);
+        totalRequest.onerror = () => reject(totalRequest.error);
+      }),
+      new Promise((resolve, reject) => {
+        pendingRequest.onsuccess = () => resolve(pendingRequest.result);
+        pendingRequest.onerror = () => reject(pendingRequest.error);
+      })
+    ]);
+    el.textContent = total
+      ? `Saved on this device: ${total.toLocaleString()} listens · Waiting for ListenBrainz: ${pending.toLocaleString()}`
+      : 'No imported listening history saved yet.';
+  } catch (error) {
+    el.textContent = error.message;
+  }
+}
+
+async function showSavedListeningHistory(direction = 0) {
+  const container = document.getElementById('savedListeningHistory');
+  const list = document.getElementById('savedListeningHistoryList');
+  if (!container || !list) return;
+  _savedHistoryPage = direction ? Math.max(0, _savedHistoryPage + direction) : 0;
+  const page = _savedHistoryPage;
+  const pageSize = 25;
+  container.classList.remove('hidden');
+  list.textContent = 'Loading saved history…';
+  try {
+    const db = await _openHistoryDb();
+    const records = await new Promise((resolve, reject) => {
+      const tx = db.transaction(LW_HISTORY_STORE, 'readonly');
+      const cursorRequest = tx.objectStore(LW_HISTORY_STORE).index('timestamp').openCursor(null, 'prev');
+      const result = [];
+      let skipped = false;
+      cursorRequest.onsuccess = () => {
+        const cursor = cursorRequest.result;
+        if (!cursor || result.length > pageSize) { resolve(result); return; }
+        if (!skipped && page > 0) { skipped = true; cursor.advance(page * pageSize); return; }
+        result.push(cursor.value);
+        cursor.continue();
+      };
+      cursorRequest.onerror = () => reject(cursorRequest.error || new Error('Could not read saved history.'));
+    });
+    if (page !== _savedHistoryPage) return;
+    list.textContent = records.length ? '' : 'No saved listens on this page.';
+    records.slice(0, pageSize).forEach(record => {
+      const row = document.createElement('div');
+      row.className = 'saved-history-row';
+      row.setAttribute('role', 'listitem');
+      const title = document.createElement('div');
+      title.className = 'saved-history-track';
+      title.textContent = record.track;
+      const detail = document.createElement('div');
+      detail.className = 'saved-history-detail';
+      detail.textContent = `${record.artist} · ${new Date(record.timestamp * 1000).toLocaleString()}` +
+        (record.timestampPrecision === 'minute' ? ' · minute precision' : '');
+      row.appendChild(title);
+      row.appendChild(detail);
+      list.appendChild(row);
+    });
+    document.getElementById('savedHistoryNewer').disabled = page === 0;
+    document.getElementById('savedHistoryOlder').disabled = records.length <= pageSize;
+  } catch (error) {
+    list.textContent = error.message;
+  }
+}
+
+function _historyValue(value) {
+  if (value == null) return '';
+  if (typeof value === 'string' || typeof value === 'number') return String(value).trim();
+  if (typeof value === 'object') {
+    return String(value.name || value['#text'] || value.text || '').trim();
+  }
+  return '';
+}
+
+function _historyTimestamp(value) {
+  if (value && typeof value === 'object') {
+    value = value.uts || value['@uts'] || value.timestamp || value['#text'];
+  }
+  if (value == null || value === '') return 0;
+  const numeric = Number(value);
+  if (Number.isFinite(numeric) && numeric > 0) return Math.floor(numeric > 9999999999 ? numeric / 1000 : numeric);
+  const parsed = Date.parse(String(value));
+  return Number.isFinite(parsed) ? Math.floor(parsed / 1000) : 0;
+}
+
+function _normaliseHistoryTrack(raw, username) {
+  if (!raw || typeof raw !== 'object' || (raw['@attr'] && raw['@attr'].nowplaying === 'true')) return null;
+  const artist = _historyValue(raw.artist || raw.artist_name);
+  const name = _historyValue(raw.name || raw.track || raw.recording_name);
+  const timestamp = _historyTimestamp(raw.date || raw.timestamp || raw.uts || raw.listened_at);
+  if (!artist || !name || !timestamp) return null;
+
+  const album = _historyValue(raw.album || raw.release_name);
+  const artistMbid = _historyValue(raw.artist?.mbid || raw.artist_mbid);
+  const trackMbid = _historyValue(raw.mbid || raw.recording_mbid);
+  const albumMbid = _historyValue(raw.album?.mbid || raw.album_mbid || raw.release_mbid);
+  const identity = [timestamp, artist.toLowerCase(), name.toLowerCase(), album.toLowerCase()];
+  if (raw.source === 'lastfm-website' && raw.timestampPrecision === 'minute') {
+    identity.push('minute', Number(raw.occurrence) || 0);
+  }
+  const id = JSON.stringify(identity);
+  return {
+    id,
+    username: String(username || '').trim(),
+    timestamp,
+    artist,
+    track: name,
+    album,
+    artistMbid,
+    trackMbid,
+    albumMbid,
+    url: _historyValue(raw.url),
+    source: raw.source === 'lastfm-website' ? 'lastfm-website' : 'export-or-api',
+    timestampPrecision: raw.timestampPrecision === 'minute' ? 'minute' : 'second',
+    lbzSynced: 0
+  };
+}
+
+function _normaliseHistoryTracks(rawTracks, username) {
+  const unique = new Map();
+  (Array.isArray(rawTracks) ? rawTracks : [rawTracks]).forEach(raw => {
+    const track = _normaliseHistoryTrack(raw, username);
+    if (track && !unique.has(track.id)) unique.set(track.id, track);
+  });
+  return [...unique.values()];
+}
+
+function _collectJsonHistoryTracks(value, result) {
+  if (Array.isArray(value)) {
+    value.forEach(item => _collectJsonHistoryTracks(item, result));
+    return;
+  }
+  if (!value || typeof value !== 'object') return;
+  if ((value.name || value.track || value.recording_name) && value.artist && (value.date || value.timestamp || value.uts || value.listened_at)) {
+    result.push(value);
+    return;
+  }
+  if (value.recenttracks && value.recenttracks.track) {
+    _collectJsonHistoryTracks(value.recenttracks.track, result);
+    return;
+  }
+  if (value.track) _collectJsonHistoryTracks(value.track, result);
+}
+
+function _parseHistoryJson(text) {
+  const parsed = JSON.parse(text);
+  const tracks = [];
+  _collectJsonHistoryTracks(parsed, tracks);
+  return tracks;
+}
+
+function _parseHistoryCsv(text) {
+  const rows = [];
+  let row = [], field = '', quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (quoted) {
+      if (char === '"' && text[i + 1] === '"') { field += '"'; i++; }
+      else if (char === '"') quoted = false;
+      else field += char;
+    } else if (char === '"') quoted = true;
+    else if (char === ',') { row.push(field); field = ''; }
+    else if (char === '\n' || char === '\r') {
+      if (char === '\r' && text[i + 1] === '\n') i++;
+      row.push(field); field = '';
+      if (row.some(cell => cell.trim())) rows.push(row);
+      row = [];
+    } else field += char;
+  }
+  if (field || row.length) { row.push(field); if (row.some(cell => cell.trim())) rows.push(row); }
+  if (rows.length < 2) throw new Error('The CSV has no scrobble rows.');
+
+  const headers = rows[0].map(value => value.trim().toLowerCase());
+  const index = key => headers.indexOf(key);
+  const column = (cells, key) => index(key) >= 0 ? cells[index(key)] : '';
+  if (index('artist') < 0 || (index('track') < 0 && index('name') < 0)) {
+    throw new Error('The CSV needs artist and track columns.');
+  }
+  return rows.slice(1).map(cells => {
+    const uts = column(cells, 'uts');
+    return {
+      artist: column(cells, 'artist'),
+      name: column(cells, 'track') || column(cells, 'name'),
+      album: column(cells, 'album'),
+      artist_mbid: column(cells, 'artist_mbid'),
+      album_mbid: column(cells, 'album_mbid'),
+      mbid: column(cells, 'track_mbid') || column(cells, 'mbid'),
+      timestamp: uts || column(cells, 'timestamp') || column(cells, 'utc_time') || column(cells, 'date')
+    };
+  });
+}
+
+function _xmlChildText(parent, tag) {
+  const child = Array.from(parent.children || []).find(node => node.tagName.toLowerCase() === tag.toLowerCase());
+  return child ? child.textContent.trim() : '';
+}
+
+function _parseHistoryXml(text) {
+  const doc = new DOMParser().parseFromString(text, 'application/xml');
+  if (doc.querySelector('parsererror')) throw new Error('The XML file could not be read.');
+  const nodes = Array.from(doc.getElementsByTagName('track'));
+  return nodes.map(node => {
+    const date = Array.from(node.children).find(child => child.tagName.toLowerCase() === 'date');
+    const artist = Array.from(node.children).find(child => child.tagName.toLowerCase() === 'artist');
+    const album = Array.from(node.children).find(child => child.tagName.toLowerCase() === 'album');
+    const mbid = Array.from(node.children).find(child => child.tagName.toLowerCase() === 'mbid');
+    return {
+      name: _xmlChildText(node, 'name'),
+      artist: artist ? artist.textContent.trim() : '',
+      artist_mbid: artist?.getAttribute('mbid') || '',
+      album: album ? album.textContent.trim() : '',
+      album_mbid: album?.getAttribute('mbid') || '',
+      mbid: mbid ? mbid.textContent.trim() : '',
+      timestamp: date?.getAttribute('uts') || date?.textContent || ''
+    };
+  });
+}
+
+function _parseHistoryFile(file, text) {
+  const trimmed = text.trimStart();
+  const lowerName = file.name.toLowerCase();
+  if (lowerName.endsWith('.json') || trimmed.startsWith('{') || trimmed.startsWith('[')) return _parseHistoryJson(text);
+  if (lowerName.endsWith('.xml') || trimmed.startsWith('<')) return _parseHistoryXml(text);
+  return _parseHistoryCsv(text);
+}
+
+function triggerHistoryImportFile() {
+  const input = document.getElementById('historyImportFileInput');
+  if (input) { input.value = ''; input.click(); }
+}
+
+function handleHistoryImportFileSelected(event) {
+  const file = event.target.files && event.target.files[0];
+  if (!file) return;
+  if (file.size > 100 * 1024 * 1024) {
+    showToast('Choose an export smaller than 100 MB', 'error');
+    event.target.value = '';
+    return;
+  }
+  if (_historyImportRunning) return;
+  _setHistoryImportBusy(true);
+  const reader = new FileReader();
+  reader.onerror = () => {
+    _setHistoryImportBusy(false);
+    event.target.value = '';
+    showToast('Could not read that export file', 'error');
+  };
+  reader.onload = async () => {
+    try {
+      const username = (document.getElementById('historyImportUsername')?.value || state.username || '').trim();
+      const rawTracks = _parseHistoryFile(file, String(reader.result || ''));
+      const tracks = _normaliseHistoryTracks(rawTracks, username);
+      if (!tracks.length) throw new Error('No dated scrobbles were found in this file.');
+      const syncWanted = !!document.getElementById('historyImportListenBrainz')?.checked;
+      const token = (document.getElementById('historyImportListenBrainzToken')?.value || '').trim();
+      if (syncWanted && !token) throw new Error('Enter your ListenBrainz user token, or turn off ListenBrainz sync.');
+      const stats = await _importHistoryRecords(tracks, username, syncWanted ? token : '', file.name);
+      _finishHistoryImport(stats, file.name);
+    } catch (error) {
+      _historyProgress(error.message, true);
+      showToast('Import failed: ' + error.message, 'error');
+    } finally {
+      _setHistoryImportBusy(false);
+      event.target.value = '';
+      _refreshHistoryImportCount();
+    }
+  };
+  reader.readAsText(file);
+}
+
+async function _saveHistoryBatch(records, username) {
+  const db = await _openHistoryDb();
+  const unique = new Map();
+  records.forEach(record => unique.set(record.id, { ...record, username: record.username || username || '', lbzSynced: 0 }));
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(LW_HISTORY_STORE, 'readwrite');
+    const store = tx.objectStore(LW_HISTORY_STORE);
+    const inserted = [];
+    unique.forEach(record => {
+      const get = store.get(record.id);
+      get.onsuccess = () => {
+        if (!get.result) {
+          store.add(record);
+          inserted.push(record);
+        }
+      };
+    });
+    tx.oncomplete = () => resolve(inserted);
+    tx.onerror = () => reject(tx.error || new Error('Could not save this history page.'));
+    tx.onabort = () => reject(tx.error || new Error('Could not save this history page.'));
+  });
+}
+
+async function _markHistorySynced(records) {
+  if (!records.length) return;
+  const db = await _openHistoryDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(LW_HISTORY_STORE, 'readwrite');
+    const store = tx.objectStore(LW_HISTORY_STORE);
+    records.forEach(record => {
+      const get = store.get(record.id);
+      get.onsuccess = () => {
+        if (!get.result) return;
+        const saved = get.result;
+        saved.lbzSynced = 1;
+        store.put(saved);
+      };
+    });
+    tx.oncomplete = resolve;
+    tx.onerror = () => reject(tx.error || new Error('Could not update ListenBrainz sync status.'));
+  });
+}
+
+async function _submitHistoryToListenBrainz(records, token) {
+  const payload = records.map(record => {
+    const additionalInfo = {};
+    if (record.artistMbid) additionalInfo.artist_mbids = [record.artistMbid];
+    if (record.trackMbid) additionalInfo.recording_mbid = record.trackMbid;
+    if (record.albumMbid) additionalInfo.release_mbid = record.albumMbid;
+    return {
+      listened_at: record.timestamp,
+      track_metadata: {
+        artist_name: record.artist,
+        recording_name: record.track,
+        ...(record.album ? { release_name: record.album } : {}),
+        ...(Object.keys(additionalInfo).length ? { additional_info: additionalInfo } : {})
+      }
+    };
+  });
+  const response = await fetch('https://api.listenbrainz.org/1/submit-listens', {
+    method: 'POST',
+    headers: {
+      'Authorization': `Token ${token}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ listen_type: 'import', payload })
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok || result.status === 'error') {
+    throw new Error(result.error || result.message || `ListenBrainz returned HTTP ${response.status}.`);
+  }
+}
+
+async function _importHistoryRecords(tracks, username, token, label) {
+  const stats = { saved: 0, duplicates: 0, synced: 0, syncError: '' };
+  let syncing = !!token;
+  for (let offset = 0; offset < tracks.length; offset += LW_HISTORY_BATCH_SIZE) {
+    _checkHistoryImportCancelled();
+    const batch = tracks.slice(offset, offset + LW_HISTORY_BATCH_SIZE);
+    const inserted = await _saveHistoryBatch(batch, username);
+    stats.saved += inserted.length;
+    stats.duplicates += batch.length - inserted.length;
+    if (syncing && inserted.length) {
+      try {
+        await _submitHistoryToListenBrainz(inserted, token);
+        await _markHistorySynced(inserted);
+        stats.synced += inserted.length;
+      } catch (error) {
+        stats.syncError = error.message;
+        syncing = false;
+      }
+    }
+    _historyProgress(`${label}: saved ${Math.min(offset + batch.length, tracks.length).toLocaleString()} of ${tracks.length.toLocaleString()} listens…`);
+  }
+  return stats;
+}
+
+function _mergeHistoryStats(target, source) {
+  target.saved += source.saved;
+  target.duplicates += source.duplicates;
+  target.synced += source.synced;
+  if (source.syncError && !target.syncError) target.syncError = source.syncError;
+  return target;
+}
+
+function _finishHistoryImport(stats, label) {
+  const message = `${label}: ${stats.saved.toLocaleString()} saved, ${stats.duplicates.toLocaleString()} duplicates skipped` +
+    (stats.synced ? `, ${stats.synced.toLocaleString()} sent to ListenBrainz` : '');
+  if (stats.syncError) {
+    _historyProgress(`${message}. ListenBrainz sync stopped: ${stats.syncError}. Saved listens remain queued for sync.`, true);
+    showToast('History saved locally; ListenBrainz sync needs attention', 'error');
+  } else {
+    _historyProgress(message);
+    showToast('Listening history imported ✓', 'success');
+  }
+}
+
+async function _lastFmRecentTracksPage(username, apiKey, page) {
+  const url = new URL(LASTFM_BASE);
+  const params = {
+    method: 'user.getRecentTracks', user: username, api_key: apiKey,
+    format: 'json', limit: 200, page
+  };
+  Object.entries(params).forEach(([key, value]) => url.searchParams.set(key, value));
+  const response = await fetch(url.toString());
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || data.error) {
+    if (Number(data.error) === 33) {
+      throw new Error('Last.fm requires an active Pro subscription for this API key’s owner. Choose Website import or an export file instead.');
+    }
+    const detail = data.message || `HTTP ${response.status}`;
+    throw new Error(data.error ? `Last.fm: ${detail}` : `Last.fm request failed (${detail}).`);
+  }
+  return data.recenttracks || {};
+}
+
+async function importLastFmHistoryByUsername() {
+  if (_historyImportRunning) return;
+  const username = (document.getElementById('historyImportUsername')?.value || '').trim();
+  if (!username) { showToast('Enter a Last.fm username', 'error'); return; }
+  const website = document.getElementById('historyImportSource')?.value !== 'api';
+  const apiKey = website ? '' : (Platform.getLastFmImportApiKey() || state.apiKey || '').trim();
+  if (!website && !apiKey) {
+    _historyProgress('No Last.fm API key is configured. Choose Website to import public history without a key, or import an export file.', true);
+    showToast('Choose Website import to continue without an API key', 'error');
+    return;
+  }
+  const syncWanted = !!document.getElementById('historyImportListenBrainz')?.checked;
+  const token = (document.getElementById('historyImportListenBrainzToken')?.value || '').trim();
+  if (syncWanted && !token) { showToast('Enter your ListenBrainz user token', 'error'); return; }
+
+  _setHistoryImportBusy(true);
+  _historyProgress(`Opening Last.fm ${website ? 'public history' : 'API'} for ${username}…`);
+  const stats = { saved: 0, duplicates: 0, synced: 0, syncError: '' };
+  const minuteOccurrences = new Map();
+  let totalPages = 1;
+  let syncToken = syncWanted ? token : '';
+  try {
+    for (let page = 1; page <= totalPages; page++) {
+      _checkHistoryImportCancelled();
+      let response;
+      if (website) {
+        _historyProgress(`Reading Last.fm website page ${page} of ${totalPages}…`);
+        const html = await Platform.readPublicLastFmHistoryPage(username, page);
+        _checkHistoryImportCancelled();
+        response = LastFmHistoryParser.parse(html, username, page);
+      } else {
+        response = await _lastFmRecentTracksPage(username, apiKey, page);
+      }
+      const attr = response['@attr'] || {};
+      if (website || page === 1) totalPages = Math.max(totalPages, parseInt(attr.totalPages, 10) || 1);
+      const raw = response.track == null ? [] : (Array.isArray(response.track) ? response.track : [response.track]);
+      if (website) raw.forEach(track => {
+        if (track.timestampPrecision !== 'minute') return;
+        const key = JSON.stringify([track.timestamp, track.artist.toLowerCase(), track.name.toLowerCase()]);
+        track.occurrence = minuteOccurrences.get(key) || 0;
+        minuteOccurrences.set(key, track.occurrence + 1);
+      });
+      const tracks = _normaliseHistoryTracks(raw, username);
+      if (!tracks.length && page === 1) throw new Error('No dated scrobbles found for that username.');
+      const pageStats = await _importHistoryRecords(tracks, username, syncToken, `Last.fm page ${page}/${totalPages}`);
+      _mergeHistoryStats(stats, pageStats);
+      if (pageStats.syncError) syncToken = '';
+      if (website && !response.hasNext) break;
+      if (page < totalPages) await new Promise(resolve => setTimeout(resolve, website ? 1500 : 250));
+    }
+    _finishHistoryImport(stats, `Last.fm import for ${username}`);
+  } catch (error) {
+    _historyProgress(`Import stopped: ${error.message}. Already saved listens remain on this device.`, true);
+    showToast('Last.fm import stopped: ' + error.message, 'error');
+  } finally {
+    if (website) Platform.closePublicLastFmHistoryBrowser();
+    _setHistoryImportBusy(false);
+    _refreshHistoryImportCount();
+  }
+}
+
+async function _nextUnsyncedHistoryBatch() {
+  const db = await _openHistoryDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(LW_HISTORY_STORE, 'readonly');
+    const request = tx.objectStore(LW_HISTORY_STORE).index('lbzSynced').openCursor(IDBKeyRange.only(0));
+    const records = [];
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor || records.length >= LW_HISTORY_BATCH_SIZE) { resolve(records); return; }
+      records.push(cursor.value);
+      cursor.continue();
+    };
+    request.onerror = () => reject(request.error || new Error('Could not read saved listens.'));
+  });
+}
+
+async function syncImportedHistoryToListenBrainz() {
+  if (_historyImportRunning) return;
+  const token = (document.getElementById('historyImportListenBrainzToken')?.value || '').trim();
+  if (!token) { showToast('Enter your ListenBrainz user token', 'error'); return; }
+  _setHistoryImportBusy(true);
+  _historyProgress('Checking locally saved listens…');
+  try {
+    let sent = 0;
+    while (true) {
+      _checkHistoryImportCancelled();
+      const batch = await _nextUnsyncedHistoryBatch();
+      if (!batch.length) break;
+      await _submitHistoryToListenBrainz(batch, token);
+      await _markHistorySynced(batch);
+      sent += batch.length;
+      _historyProgress(`Sent ${sent.toLocaleString()} listens to ListenBrainz…`);
+    }
+    _historyProgress(sent ? `ListenBrainz sync complete: ${sent.toLocaleString()} listens sent.` : 'No unsynced listens are waiting.');
+    showToast(sent ? 'ListenBrainz sync complete ✓' : 'No listens waiting for sync', 'success');
+  } catch (error) {
+    _historyProgress(`ListenBrainz sync stopped: ${error.message}. Remaining listens are still queued.`, true);
+    showToast('ListenBrainz sync stopped: ' + error.message, 'error');
+  } finally {
+    _setHistoryImportBusy(false);
+    _refreshHistoryImportCount();
+  }
+}
+
+// ═════════════════════════════════════════════════════════════
 //  BACKUP / RESTORE
 //
 //  Backup file is a JSON snapshot of the ENTIRE localStorage —
-//  seen tracks, generated playlists, playlist history, saved
-//  preferences and settings all live there, so a full snapshot
-//  is the only way to guarantee nothing is missed.
+//  The backup also includes imported listening history from IndexedDB.
 //
 //  File shape:
 //  {
 //    type: "lastwave-backup", schemaVersion: 1,
 //    createdAt: "<ISO date>", appVersion: "1.0.0",
-//    data: { "<localStorage key>": "<localStorage value>", ... }
+//    data: { "<localStorage key>": "<localStorage value>", ... },
+//    history: [ { id, timestamp, artist, track, ... }, ... ]
 //  }
 // ═════════════════════════════════════════════════════════════
 
 const LW_BACKUP_TYPE           = 'lastwave-backup';
 const LW_BACKUP_SCHEMA_VERSION = 1;
 
-function backupData() {
+async function _readAllImportedHistory() {
+  const db = await _openHistoryDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(LW_HISTORY_STORE, 'readonly');
+    const request = tx.objectStore(LW_HISTORY_STORE).getAll();
+    request.onsuccess = () => resolve(request.result || []);
+    request.onerror = () => reject(request.error || new Error('Could not read imported history.'));
+  });
+}
+
+async function _replaceImportedHistory(records) {
+  const db = await _openHistoryDb();
+  const clean = (Array.isArray(records) ? records : []).filter(record =>
+    record && typeof record.id === 'string' && typeof record.timestamp === 'number'
+      && typeof record.artist === 'string' && typeof record.track === 'string'
+  );
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(LW_HISTORY_STORE, 'readwrite');
+    const store = tx.objectStore(LW_HISTORY_STORE);
+    store.clear();
+    clean.forEach(record => store.put(record));
+    tx.oncomplete = resolve;
+    tx.onerror = () => reject(tx.error || new Error('Could not restore imported history.'));
+    tx.onabort = () => reject(tx.error || new Error('Could not restore imported history.'));
+  });
+}
+
+async function backupData() {
   try {
     const snapshot = {};
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
       snapshot[key] = localStorage.getItem(key);
     }
+    const importedHistory = await _readAllImportedHistory();
 
     const backup = {
       type: LW_BACKUP_TYPE,
       schemaVersion: LW_BACKUP_SCHEMA_VERSION,
       createdAt: new Date().toISOString(),
       appVersion: '1.0.0',
-      data: snapshot
+      data: snapshot,
+      history: importedHistory
     };
 
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
@@ -427,41 +1067,53 @@ function handleRestoreFileSelected(event) {
       return;
     }
 
-    const trackCount = Object.keys(parsed.data).length;
+    if (parsed.history != null && !Array.isArray(parsed.history)) {
+      showToast('This backup has an invalid listening history section', 'error');
+      return;
+    }
+    const trackCount = Object.keys(parsed.data).length + (parsed.history?.length || 0);
     showModal(
       'Restore Data',
       `This will replace all current saved songs, playlists, preferences and settings with the contents of this backup (${trackCount} item${trackCount === 1 ? '' : 's'}). This cannot be undone. Continue?`,
-      () => _applyRestore(parsed.data)
+      () => _applyRestore(parsed.data, parsed.history || [])
     );
   };
   reader.readAsText(file);
 }
 
-function _applyRestore(restoredData) {
+async function _applyRestore(restoredData, restoredHistory) {
   // Snapshot current data first so a mid-restore failure can be rolled
   // back — the user is never left with a half-applied or empty state.
   const previous = {};
+  let previousHistory = null;
+  let storageChanged = false;
+  let historyChanged = false;
   try {
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
       previous[key] = localStorage.getItem(key);
     }
+    previousHistory = await _readAllImportedHistory();
 
+    storageChanged = true;
     localStorage.clear();
     Object.keys(restoredData).forEach(key => {
       const value = restoredData[key];
       localStorage.setItem(key, typeof value === 'string' ? value : JSON.stringify(value));
     });
+    await _replaceImportedHistory(restoredHistory);
+    historyChanged = true;
 
     showToast('Backup restored ✓ Reloading…', 'success');
     setTimeout(() => location.reload(), 900);
   } catch (e) {
     // Roll back to the pre-restore snapshot so nothing is lost.
     try {
-      localStorage.clear();
-      Object.keys(previous).forEach(key => {
-        localStorage.setItem(key, previous[key]);
-      });
+      if (storageChanged) {
+        localStorage.clear();
+        Object.keys(previous).forEach(key => localStorage.setItem(key, previous[key]));
+      }
+      if (historyChanged && previousHistory) await _replaceImportedHistory(previousHistory);
     } catch (rollbackError) { /* best effort */ }
     showToast('Restore failed — your previous data was kept', 'error');
   }

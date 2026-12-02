@@ -41,6 +41,40 @@
   line-height: 1.5;
 }
 
+.history-import-card { padding: 20px; }
+.history-import-sync-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 16px 2px 10px;
+  color: var(--text2);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.history-import-sync-option input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--md-primary);
+  flex: 0 0 auto;
+}
+.history-import-progress {
+  margin-top: 12px;
+  color: var(--text2);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.history-import-progress.history-import-error { color: #ef6c6c; }
+.saved-history-list { margin: 14px 0; }
+.saved-history-row {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border, rgba(255,255,255,.12));
+  overflow-wrap: anywhere;
+}
+.saved-history-track { color: var(--text); font-size: 14px; font-weight: 600; }
+.saved-history-detail { color: var(--text2); font-size: 12px; margin-top: 4px; line-height: 1.5; }
+.saved-history-paging { display: flex; gap: 12px; justify-content: space-between; }
+
 /* Backup/Restore hints only — kept to one line so the Data card reads
    cleanly. Scoped to its own class so the other hints in the same card
    (Clear Discovery History / Clear All Saved Data) are untouched. */

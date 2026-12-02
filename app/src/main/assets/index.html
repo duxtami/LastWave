@@ -112,14 +112,15 @@
   })();
 </script>
 
-<script src="bridge.js"></script>
+<script src="bridge.js?v=13"></script>
+<script src="history-parser.js?v=13"></script>
 <script>Platform.initSystemInsets();</script>
 <!-- Bump this ?v= whenever app.js or nav.js changes — mirrors nav.js's
      BUILD_VERSION convention. These two files load on every launch and
      previously had no cache-busting at all, so a rebuilt app.js could
      silently keep running the WebView's old cached copy. -->
-<script src="app.js?v=9"></script>
-<script src="nav.js?v=9"></script>
+<script src="app.js?v=13"></script>
+<script src="nav.js?v=13"></script>
 
 </body>
 </html>

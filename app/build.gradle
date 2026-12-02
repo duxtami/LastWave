@@ -11,6 +11,16 @@ configurations.all {
     }
 }
 
+def lastfmImportProperties = new Properties()
+def lastfmImportPropertiesFile = rootProject.file('lastfm-import.properties')
+if (lastfmImportPropertiesFile.exists()) {
+    lastfmImportPropertiesFile.withInputStream { lastfmImportProperties.load(it) }
+}
+def lastfmImportApiKey = (project.findProperty('LASTFM_API_KEY')
+        ?: System.getenv('LASTFM_API_KEY')
+        ?: lastfmImportProperties.getProperty('LASTFM_API_KEY')
+        ?: '').toString()
+
 android {
     namespace 'com.lastwave.app'
     compileSdk 34
@@ -21,6 +31,11 @@ android {
         targetSdk 34
         versionCode 1
         versionName "1.0.0"
+        buildConfigField "String", "LASTFM_IMPORT_API_KEY", "\"${lastfmImportApiKey.replace('\\', '\\\\').replace('\"', '\\\"')}\""
+    }
+
+    buildFeatures {
+        buildConfig true
     }
 
     buildTypes {

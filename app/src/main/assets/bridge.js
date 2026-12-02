@@ -254,6 +254,49 @@ const Platform = {
     } catch { return ''; }
   },
 
+  /** App-owned, read-only Last.fm API key used only by the history importer. */
+  getLastFmImportApiKey() {
+    try {
+      return (Platform.isNative() && window.AndroidBridge.getLastFmImportApiKey)
+        ? window.AndroidBridge.getLastFmImportApiKey()
+        : '';
+    } catch { return ''; }
+  },
+
+  /** Read a public library page in an isolated browser; no Last.fm API key. */
+  readPublicLastFmHistoryPage(username, page) {
+    if (!Platform.isNative() || !window.AndroidBridge.readPublicLastFmHistoryPage) {
+      return Promise.reject(new Error('Website import is available in the Android app. You can import an export file here.'));
+    }
+    return new Promise((resolve, reject) => {
+      const id = `history-${Date.now()}-${++_publicHistoryRequestSequence}`;
+      const timer = setTimeout(() => {
+        _publicHistoryRequests.delete(id);
+        Platform.closePublicLastFmHistoryBrowser();
+        reject(new Error('Last.fm timed out. Try again later or import an export file.'));
+      }, 185000);
+      _publicHistoryRequests.set(id, { resolve, reject, timer });
+      try {
+        window.AndroidBridge.readPublicLastFmHistoryPage(id, username, page);
+      } catch (error) {
+        clearTimeout(timer);
+        _publicHistoryRequests.delete(id);
+        reject(error);
+      }
+    });
+  },
+
+  closePublicLastFmHistoryBrowser() {
+    if (Platform.isNative() && window.AndroidBridge.closePublicLastFmHistoryBrowser) {
+      window.AndroidBridge.closePublicLastFmHistoryBrowser();
+    }
+    _publicHistoryRequests.forEach(request => {
+      clearTimeout(request.timer);
+      request.reject(new Error('Import cancelled.'));
+    });
+    _publicHistoryRequests.clear();
+  },
+
   /**
    * Persist the Last.fm session key to Android SharedPreferences.
    *
@@ -347,3 +390,14 @@ const Platform = {
 // ── Global callback for Java's ViewCompat inset listener ──────────────────────
 // Java calls: window._applySystemInsets(top, bottom)
 window._applySystemInsets = (top, bottom) => Platform.applySystemInsets(top, bottom);
+
+const _publicHistoryRequests = new Map();
+let _publicHistoryRequestSequence = 0;
+window._lwPublicLastFmPageResult = (id, html, error) => {
+  const request = _publicHistoryRequests.get(id);
+  if (!request) return;
+  _publicHistoryRequests.delete(id);
+  clearTimeout(request.timer);
+  if (error) request.reject(new Error(error));
+  else request.resolve(html);
+};
